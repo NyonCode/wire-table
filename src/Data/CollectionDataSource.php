@@ -246,23 +246,31 @@ final class CollectionDataSource implements DataSource
 
         // Operators arrive as the filters write them — TextFilter says `LIKE`,
         // NumberRangeFilter `BETWEEN` — so they are compared case-insensitively.
+        //
+        // A missing value equals nothing and so is "not" everything: the
+        // negatives keep it, the way the model path's `whereNull(…) OR …`
+        // does. Said outright, because PHP's loose `==` holds null equal to
+        // '' and '0', and "is not 0" would drop the rows with no value.
         return match (strtolower($filter->operator)) {
-            '=' => $value == self::scalar($operand),
-            '!=', '<>' => $value != self::scalar($operand),
+            '=' => $value !== null && $value == self::scalar($operand),
+            '!=', '<>' => $value === null || $value != self::scalar($operand),
             '>' => $value > $operand,
             '>=' => $value >= $operand,
             '<' => $value < $operand,
             '<=' => $value <= $operand,
             'like' => self::like($value, (string) $operand),
             'not like' => ! self::like($value, (string) $operand),
-            'in' => is_array($operand) && in_array($value, array_map(self::scalar(...), $operand), false),
-            'not in' => is_array($operand) && ! in_array($value, array_map(self::scalar(...), $operand), false),
+            'in' => is_array($operand) && $value !== null && in_array($value, array_map(self::scalar(...), $operand), false),
+            'not in' => is_array($operand) && ($value === null || ! in_array($value, array_map(self::scalar(...), $operand), false)),
             // Either bound may be missing: "at least 100" is [100, null].
             'between' => is_array($operand)
                 && (($operand[0] ?? null) === null || $value >= $operand[0])
                 && (($operand[1] ?? null) === null || $value <= $operand[1]),
             'is null' => $value === null,
             'is not null' => $value !== null,
+            // A text filter's "is empty": no value, or a blank one.
+            'is empty' => $value === null || $value === '',
+            'is not empty' => $value !== null && $value !== '',
             default => throw UnsupportedQueryAspectException::notDeclared(
                 "filter operator [{$filter->operator}]",
                 self::class,
@@ -326,7 +334,7 @@ final class CollectionDataSource implements DataSource
         }
 
         if (is_numeric($a) && is_numeric($b)) {
-            return (float) $a <=> (float) $b;
+            return self::compareNumbers($a, $b);
         }
 
         if ((is_string($a) || $a instanceof \Stringable) && (is_string($b) || $b instanceof \Stringable)) {
@@ -334,6 +342,50 @@ final class CollectionDataSource implements DataSource
         }
 
         return $a <=> $b;
+    }
+
+    /**
+     * Order two numbers exactly where they are whole: a float holds 53 bits,
+     * so 2^53 and 2^53 + 1 — as ints or as digit strings, which an id or an
+     * amount in cents read from JSON often is — would tie. Integers compare as
+     * integers, digit strings by sign, then length, then digit by digit, and
+     * only a decimal or an exponent goes through a float.
+     */
+    private static function compareNumbers(int|float|string $a, int|float|string $b): int
+    {
+        if (is_int($a) && is_int($b)) {
+            return $a <=> $b;
+        }
+
+        $x = self::wholeNumber($a);
+        $y = self::wholeNumber($b);
+
+        if ($x === null || $y === null) {
+            return (float) $a <=> (float) $b;
+        }
+
+        if ($x[0] !== $y[0]) {
+            return $x[0] <=> $y[0];
+        }
+
+        $magnitude = (strlen($x[1]) <=> strlen($y[1])) ?: (strcmp($x[1], $y[1]) <=> 0);
+
+        return $x[0] * $magnitude;
+    }
+
+    /**
+     * A whole number as its sign and its digits without leading zeros, or null
+     * when it carries a decimal point or an exponent.
+     *
+     * @return array{0: int, 1: string}|null
+     */
+    private static function wholeNumber(int|float|string $value): ?array
+    {
+        if (is_float($value) || preg_match('/^\s*([+-]?)0*(\d+)\s*$/', (string) $value, $match) !== 1) {
+            return null;
+        }
+
+        return [$match[1] === '-' && $match[2] !== '0' ? -1 : 1, $match[2]];
     }
 
     private static function collate(string $a, string $b): int
