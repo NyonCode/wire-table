@@ -17,12 +17,14 @@ use NyonCode\WireCore\Actions\Concerns\InteractsWithActions;
 use NyonCode\WireCore\Actions\Support\ModalIslandHook;
 use NyonCode\WireCore\Core\Events\TableRefreshed;
 use NyonCode\WireCore\Core\Support\Trans;
+use NyonCode\WireCore\Foundation\Attributes\ServerOnly;
 use NyonCode\WireCore\Foundation\Support\RecordVersion;
 use NyonCode\WireCore\Notifications\Notification;
 use NyonCode\WireCore\Notifications\NotificationAction;
 use NyonCode\WireCore\Notifications\NotificationManager;
 use NyonCode\WireTable\Columns\SelectColumn;
 use NyonCode\WireTable\Support\SubRowKey;
+use Symfony\Component\HttpFoundation\Response;
 
 /**
  * Backing the shared action engine with the table's state container.
@@ -187,6 +189,7 @@ trait InteractsWithTableActions
      * and delegating means grouped actions and behaviour-only record actions
      * stay findable without a second copy of the search drifting from the first.
      */
+    #[ServerOnly]
     public function resolveActionByName(string $name): ?Action
     {
         return $this->findAction($name);
@@ -206,6 +209,7 @@ trait InteractsWithTableActions
      * @param  array<int, mixed>  $keys
      * @return array<int, Model>
      */
+    #[ServerOnly]
     public function resolveRecordsByKey(array $keys): array
     {
         if ($keys === []) {
@@ -365,7 +369,10 @@ trait InteractsWithTableActions
         // An inactive record whose state withholds its actions refuses the modal
         // too: the inert action cell is a client fact, and a modal opened from a
         // forged mount would run the action at the end of it.
-        if (! $record || $this->isRowActionLocked($recordKey, $record) || $action->isDisabled($record)) {
+        // A hidden or unauthorized action — on its own or through a group it sits
+        // in — opens nothing either: the submit would only be refused, and its
+        // form defaults are not the caller's to read.
+        if (! $record || $this->isRowActionLocked($recordKey, $record) || $action->isDisabled($record) || ! $action->canExecute($record)) {
             return;
         }
 
@@ -547,13 +554,22 @@ trait InteractsWithTableActions
 
     /**
      * Execute table action
+     *
+     * `$confirmed` is not honoured here: this is what a button calls, and the
+     * confirmed pass skips the action's before() hooks — where a halt, and
+     * often a guard, lives. Only {@see submitHaltModal()} starts that pass,
+     * after the halt's own form validated; code that must run it directly
+     * calls the `*WithData()` method with `confirmed: true`. The parameter
+     * stays for the signature.
+     *
+     * @return Response|null
      */
-    public function executeTableAction(string $recordKey, string $actionName, bool $confirmed = false): void
+    public function executeTableAction(string $recordKey, string $actionName, bool $confirmed = false)
     {
         $action = $this->findRowAction($actionName, $recordKey);
 
         if (! $action) {
-            return;
+            return null;
         }
 
         // Through the source, and unwrapped straight away: the framework
@@ -566,13 +582,13 @@ trait InteractsWithTableActions
         // openActionModal(). A bulk action is deliberately not covered: it acts
         // on a selection, which is governed by selectable() instead.
         if (! $record || $this->isRowActionLocked($recordKey, $record) || ! $action->canExecute($record)) {
-            return;
+            return null;
         }
 
-        $this->executeActionPipeline($action, [
+        return $this->executeActionPipeline($action, [
             'record' => $record,
             'data' => [],
-        ], $recordKey, 'row', $confirmed);
+        ], $recordKey, 'row');
     }
 
     /**
@@ -599,6 +615,7 @@ trait InteractsWithTableActions
     /**
      * Send a notification through the resolved notification driver.
      */
+    #[ServerOnly]
     public function sendNotification(Notification $notification): void
     {
         $driver = $this->getTable()->getNotificationDriver();
